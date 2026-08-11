@@ -57,7 +57,6 @@ Input paths can alternatively be supplied through `PSCT_FEAT_DIR`, `PSCT_SPLIT_D
 - prototypes: 16
 - transport iterations: 6
 - transport temperature: 0.15
-- maximum instances per WSI: 10,000
 - optimizer: AdamW, learning rate `5e-5`, weight decay `1e-4`
 - survival mini-batch size: 8
 - maximum epochs: 50; early-stopping patience: 8
