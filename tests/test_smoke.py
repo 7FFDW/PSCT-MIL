@@ -1,10 +1,12 @@
-"""End-to-end synthetic smoke & roundtrip test for PSCT-MIL (runs in ~5 seconds on CPU/GPU)."""
+"""Synthetic PSCT-MIL tests for training, output protection and visualization."""
 import json
 import subprocess
 import sys
 import tempfile
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from types import SimpleNamespace
+from unittest.mock import patch
 
 import h5py
 import numpy as np
@@ -16,6 +18,7 @@ sys.path.insert(0, str(ROOT))
 sys.path.insert(0, str(ROOT / "psct_mil"))
 
 from psct_mil import PSCTMILSurvival, psct_mil_loss
+from train import prepare_output_dir, save_checkpoint
 import visualize_psct_transport as vis
 
 
@@ -65,11 +68,42 @@ def test_psct_mil_forward_backward_and_intervention():
         assert ceff.shape == (16,) and torch.isfinite(ceff).all()
 
     print(
-        f"[1/2] Model smoke PASSED | loss={float(loss.detach()):.4f} | "
+        f"[1/3] Model smoke PASSED | loss={float(loss.detach()):.4f} | "
         f"active_prior={(prior > 0).sum().item()}/16 | "
         f"active_mass={(mass > 0).sum().item()}/16 | "
         f"max_|delta_r|={float(ceff.abs().max()):.4f}"
     )
+
+
+def test_output_protection():
+    with tempfile.TemporaryDirectory() as td:
+        base = Path(td) / "runs" / "BRCA"
+        assert Path(prepare_output_dir(base, resume=False)) == base
+        checkpoint = base / "best.pth"
+        save_checkpoint({"weight": torch.tensor([1.0])}, checkpoint)
+        original = checkpoint.read_bytes()
+
+        def fail_write(state, path):
+            Path(path).write_bytes(b"partial")
+            raise OSError("Simulated write failure")
+
+        with patch("torch.save", side_effect=fail_write):
+            try:
+                save_checkpoint({"weight": torch.tensor([2.0])}, checkpoint)
+            except OSError as exc:
+                assert "Simulated write failure" in str(exc)
+            else:
+                raise AssertionError("Expected the write to fail")
+        assert checkpoint.read_bytes() == original
+        assert list(base.iterdir()) == [checkpoint]
+
+        with ThreadPoolExecutor(max_workers=3) as pool:
+            runs = list(pool.map(lambda _: Path(prepare_output_dir(base, resume=False)), range(3)))
+        assert set(runs) == {base / f"run_{n:03d}" for n in (1, 2, 3)}
+        assert Path(prepare_output_dir(runs[0], resume=True)) == runs[0]
+        assert checkpoint.read_bytes() == original
+
+    print("[2/3] Concurrent launches and interrupted checkpoint write PASSED!")
 
 
 def test_train_fresh_default_and_visualization_roundtrip():
@@ -160,11 +194,28 @@ def test_train_fresh_default_and_visualization_roundtrip():
         cfg1 = json.loads((out_dir / "psct_mil_fold_1_config.json").read_text(encoding="utf-8"))
         assert cfg1["num_prototypes"] == 6
 
-        # Run 2 in SAME output-dir with K=8 (must train fresh, NOT reuse K=6 checkpoint!)
+        original = {p.name: p.read_bytes() for p in out_dir.iterdir() if p.is_file()}
+        assert {"psct_mil_fold_1.pth", "psct_mil_fold_1_pathway_meta.npz",
+                "psct_mil_fold_1_config.json", "results.json", "psct_mil_test_results.xlsx"} <= original.keys()
+
+        # A different K must train from scratch and leave all original files intact.
         r2 = subprocess.run(base_cmd + ["--num-prototypes", "8"], capture_output=True, text=True)
-        assert r2.returncode == 0, f"train.py Run 2 (fresh overwrite default) failed:\n{r2.stdout}\n{r2.stderr}"
-        cfg2 = json.loads((out_dir / "psct_mil_fold_1_config.json").read_text(encoding="utf-8"))
+        assert r2.returncode == 0, f"train.py Run 2 (fresh, isolated) failed:\n{r2.stdout}\n{r2.stderr}"
+        new_dir = out_dir / "run_001"
+        assert f"Output directory: {new_dir.resolve()}" in r2.stdout
+        assert {p.name: p.read_bytes() for p in out_dir.iterdir() if p.is_file()} == original
+        cfg2 = json.loads((new_dir / "psct_mil_fold_1_config.json").read_text(encoding="utf-8"))
         assert cfg2["num_prototypes"] == 8
+
+        # Explicit resume must keep the selected run's model and use that same folder.
+        checkpoint = new_dir / "psct_mil_fold_1.pth"
+        saved = checkpoint.read_bytes()
+        resume_cmd = base_cmd.copy()
+        resume_cmd[resume_cmd.index("--output-dir") + 1] = str(new_dir)
+        resumed = subprocess.run(resume_cmd + ["--resume"], capture_output=True, text=True)
+        assert resumed.returncode == 0, resumed.stdout + resumed.stderr
+        assert "Using existing checkpoint:" in resumed.stdout
+        assert checkpoint.read_bytes() == saved and not (new_dir / "run_001").exists()
 
         # Visualization checkpoint loading + inference + pathway occlusion roundtrip
         vargs = SimpleNamespace(
@@ -175,7 +226,7 @@ def test_train_fresh_default_and_visualization_roundtrip():
             survival_csv=clin_csv,
             gene_expression=gene_csv,
             pathway_map=pw_csv,
-            checkpoint_dir=out_dir,
+            checkpoint_dir=new_dir,
             patch_size=0,
         )
         targs = vis.prepare_train_args(vargs)
@@ -190,9 +241,10 @@ def test_train_fresh_default_and_visualization_roundtrip():
         sens = vis.compute_pathway_drivers(model, case, p_names, vargs, device, pathway_mask=p_mask)
         assert sens.shape == (n_pathways, 8) and np.isfinite(sens).all()
 
-    print("[2/2] Train fresh-default + Visualization checkpoint roundtrip PASSED!")
+    print("[3/3] Fresh training, resume and visualization roundtrip PASSED!")
 
 
 if __name__ == "__main__":
     test_psct_mil_forward_backward_and_intervention()
+    test_output_protection()
     test_train_fresh_default_and_visualization_roundtrip()

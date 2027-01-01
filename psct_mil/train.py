@@ -2,6 +2,9 @@ import argparse
 import json
 import os
 import sys
+import tempfile
+from itertools import count
+from pathlib import Path
 
 import numpy as np
 import pandas as pd
@@ -18,6 +21,39 @@ import survival_data as data
 from model import PSCTMILSurvival, cox_ph_loss, psct_mil_loss
 
 
+def prepare_output_dir(output_dir, *, resume):
+    """Reserve one directory for the whole run, even with concurrent fresh launches."""
+    requested = Path(output_dir)
+    selected = requested
+    if resume:
+        if not requested.is_dir():
+            raise FileNotFoundError(f"--resume requires an existing run directory: {requested}")
+    else:
+        try:
+            requested.mkdir(parents=True)
+        except FileExistsError:
+            if not requested.is_dir():
+                raise
+            # Exclusive mkdir avoids a race between choosing a name and claiming it.
+            for number in count(1):
+                selected = requested / f"run_{number:03d}"
+                try:
+                    selected.mkdir()
+                except FileExistsError:
+                    continue
+                break
+    print(f"Output directory: {selected.resolve()}", flush=True)
+    return str(selected)
+
+
+def save_checkpoint(state, checkpoint):
+    """Keep the last valid model if writing a better one fails."""
+    with tempfile.TemporaryDirectory(dir=Path(checkpoint).parent) as tmp:
+        staged = Path(tmp) / "model.pth"
+        torch.save({k: v.detach().cpu() for k, v in state.items()}, staged)
+        os.replace(staged, checkpoint)
+
+
 def get_args(argv=None):
     p = argparse.ArgumentParser(description="PSCT-MIL five-fold survival training")
     p.add_argument("--feat-dir", default="data/TCGA/BRCA/uni2_h")
@@ -29,7 +65,8 @@ def get_args(argv=None):
                    help="Drop and report patients without gene expression before training, or fail immediately")
     p.add_argument("--strict-patient-split", action="store_true",
                    help="Fail immediately if raw split CSVs contain patient overlap across train/val/test")
-    p.add_argument("--output-dir", default="runs/BRCA")
+    p.add_argument("--output-dir", default="runs/BRCA",
+                   help="Fresh runs use a numbered subdirectory if this directory exists")
     p.add_argument("--fold-list", type=int, nargs="+", default=[1, 2, 3, 4, 5])
     p.add_argument("--device-ids", default="0")
     p.add_argument("--seed", type=int, default=42)
@@ -91,7 +128,7 @@ def get_args(argv=None):
     p.add_argument("--resume", action="store_true",
                    help="Reuse existing fold checkpoint in --output-dir instead of training fresh")
     p.add_argument("--overwrite", action="store_true",
-                   help="Deprecated compatibility flag (fresh training is now the default unless --resume is set)")
+                   help="Deprecated alias for a fresh run. Previous runs are preserved.")
     p.add_argument("--test", dest="test", action="store_true")
     p.add_argument("--no-test", dest="test", action="store_false")
     p.add_argument("--plot-km", dest="plot_km", action="store_true",
@@ -114,6 +151,8 @@ def get_args(argv=None):
     args = p.parse_args(argv)
     if args.overwrite and args.resume:
         raise ValueError("Cannot specify both --overwrite and --resume")
+    if len(set(args.fold_list)) != len(args.fold_list):
+        p.error("--fold-list cannot contain duplicate folds")
     required = [args.feat_dir, args.csv_dir, args.survival_csv, args.gene_expression, args.pathway_map]
     missing = [x for x in required if not os.path.exists(x)]
     if missing:
@@ -1062,7 +1101,6 @@ def main():
     device = torch.device(f"cuda:{device_id}" if torch.cuda.is_available() else "cpu")
     print("Using device:", device)
     print(f"Feature directory: {args.feat_dir}; input projection: {args.input_dim} -> {args.hidden_dim}")
-    os.makedirs(args.output_dir, exist_ok=True)
     expr_raw, pathway_mask, pathways, genes = data.load_gene_expression_and_mask(args)
     results = []
     test_predictions_by_fold = {}
@@ -1081,7 +1119,11 @@ def main():
         feature_cache = {}
         print(f"In-RAM feature cache enabled (dtype={args.cache_features}); each slide is read from disk once.")
 
-    for fold in args.fold_list:
+    args.output_dir = prepare_output_dir(args.output_dir, resume=args.resume)
+    run_args = args
+    for fold in run_args.fold_list:
+        # Settings restored from one checkpoint belong only to that fold.
+        args = argparse.Namespace(**vars(run_args))
         data.set_seed(args.seed + int(fold))
         train_rec, val_rec, test_rec = data.read_survival_splits(
             os.path.join(args.csv_dir, f"fold_{fold}.csv"),
@@ -1121,8 +1163,8 @@ def main():
                     if key in saved_cfg and hasattr(args, key):
                         setattr(args, key, saved_cfg[key])
         else:
-            if os.path.exists(checkpoint):
-                os.remove(checkpoint)
+            if os.path.lexists(checkpoint):
+                raise FileExistsError(f"Refusing to replace an existing checkpoint: {checkpoint}")
             expr_z, mean, std = data.standardize_gene_expression(expr_raw, train_rec)
 
         test_loader = None
@@ -1210,7 +1252,7 @@ def main():
                     if np.isfinite(val_cidx) and val_cidx > best:
                         best, bad = val_cidx, 0
                         src = eval_state if eval_state is not None else model.state_dict()
-                        torch.save({k: v.detach().cpu() for k, v in src.items()}, checkpoint)
+                        save_checkpoint(src, checkpoint)
                     else:
                         bad += 1
                     if bad >= args.patience:
@@ -1218,8 +1260,9 @@ def main():
                         break
             if val_bags_gpu is not None:
                 del val_bags_gpu, val_mols_gpu
-            if not os.path.isfile(checkpoint):
-                raise RuntimeError(f"No valid checkpoint produced for fold {fold} (all val C-index values were non-finite)")
+            if not np.isfinite(best) or not os.path.isfile(checkpoint):
+                raise RuntimeError(f"No valid checkpoint produced for fold {fold}. "
+                                   "Check --epochs, --min-epoch-select and validation C-index.")
         else:
             print("Using existing checkpoint:", checkpoint)
 

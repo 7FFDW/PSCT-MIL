@@ -74,7 +74,7 @@ conda activate psct-mil
 pip install -r requirements.txt
 ```
 
-Verify installation with the self-contained synthetic smoke test (runs in ~2 seconds on CPU or GPU):
+Run the synthetic tests for model training, checkpoint protection and visualization.
 
 ```bash
 python tests/test_smoke.py
@@ -112,6 +112,18 @@ python scripts/run_cohort.py --cohort BRCA --mode train --data-root data --outpu
 ```
 
 Supported `--cohort` values: `BLCA`, `BRCA`, `LUAD`, `UCEC`, `GBMLGG` (hyperparameters automatically loaded from `configs/cohorts.json`).
+
+### Keep earlier runs
+
+The first training run creates `runs/BRCA`. If that directory already exists, even when empty, a fresh run creates the next available subdirectory, such as `runs/BRCA/run_001` or `runs/BRCA/run_002`. All folds, checkpoints, normalization files and reports for that invocation stay together. Ablation runs follow the same rule under `runs/BRCA/paper_experiments`. The deprecated `--overwrite` flag also starts a separate run.
+
+The program prints the actual output directory. Use that path as `--checkpoint-dir` for visualization. To reuse a specific run, pass its directory explicitly and keep the same data, patient splits and model settings.
+
+```bash
+python scripts/run_cohort.py --cohort BRCA --mode train --resume --output-dir runs/BRCA/run_001
+```
+
+With `--resume`, training evaluates saved fold models and trains missing folds. It updates reports in the selected directory. Ablations reuse completed experiment and fold entries. Run only one process at a time when resuming a given directory.
 
 ### Run all five TCGA cohorts
 

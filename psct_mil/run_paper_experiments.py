@@ -30,6 +30,7 @@ from train import (
     load_nvme_memmap_cache,
     load_state_dict_safe,
     make_model,
+    prepare_output_dir,
     sample_bag,
     sample_fixed_bag,
 )
@@ -243,7 +244,8 @@ def main():
     p.add_argument("--survival-csv", required=True)
     p.add_argument("--gene-expression", required=True)
     p.add_argument("--pathway-map", required=True)
-    p.add_argument("--output-dir", required=True)
+    p.add_argument("--output-dir", required=True,
+                   help="Fresh runs use a numbered subdirectory if this directory exists")
     p.add_argument("--sections", nargs="+", default=["Table3", "Table4", "Table5", "Table6", "Fig2", "Fig3", "Fig6"])
     p.add_argument("--nvme-cache-dir", default="")
     p.add_argument("--cache-features", choices=("none", "fp16", "bf16", "fp32"), default="fp16")
@@ -296,13 +298,12 @@ def main():
     p.add_argument("--resume", action="store_true",
                    help="Resume from existing paper_experiments_results.json in --output-dir")
     p.add_argument("--overwrite", action="store_true",
-                   help="Deprecated compatibility flag (fresh execution is now the default unless --resume is set)")
+                   help="Deprecated alias for a fresh run. Previous runs are preserved.")
     p.set_defaults(use_dustbin=True, unsigned_pathway_mean=False, missing_pathway="drop")
     args = p.parse_args()
     if args.overwrite and args.resume:
         raise ValueError("Cannot specify both --overwrite and --resume")
 
-    os.makedirs(args.output_dir, exist_ok=True)
     device = torch.device(f"cuda:{str(args.device_ids).split(',')[0]}" if torch.cuda.is_available() else "cpu")
     print(f"=== PSCT-MIL Paper Experiments | Cohort={args.cohort} | Device={device} ===", flush=True)
 
@@ -313,6 +314,7 @@ def main():
         {} if cache_dtype is not None else None
     )
 
+    args.output_dir = prepare_output_dir(args.output_dir, resume=args.resume)
     if "Fig6" in args.sections:
         run_efficiency_benchmark(args, pathway_mask, device, args.output_dir)
 
