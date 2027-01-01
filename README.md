@@ -1,69 +1,159 @@
-# PSCT-MIL
+# PSCT-MIL: From Pathways to Phenotypes — Sparse Conditional Transport for Multimodal Cancer Survival Prediction
 
-Minimal, standalone implementation of **Pathway-induced Sparse Conditional Transport Multiple Instance Learning (PSCT-MIL)** for multimodal survival prediction from pre-extracted WSI patch features and transcriptomic data.
+[![PyTorch](https://img.shields.io/badge/PyTorch-%3E%3D2.1-EE4C2C.svg?logo=pytorch)](https://pytorch.org/)
+[![Python](https://img.shields.io/badge/Python-%3E%3D3.10-3776AB.svg?logo=python)](https://www.python.org/)
+[![License: MIT](https://img.shields.io/badge/License-MIT-green.svg)](LICENSE)
 
-The repository intentionally contains only source code and documentation. Dataset files, fold definitions, extracted features, checkpoints, and experimental outputs are not included.
+Official PyTorch implementation of **Pathway-induced Sparse Conditional Transport MIL (PSCT-MIL)** for weakly supervised histology–transcriptomic cancer survival prediction.
 
-## Files
+<p align="center">
+  <img src="assets/framework.jpg" width="100%" alt="PSCT-MIL Framework Overview"/>
+</p>
+
+## Highlights
+
+- **Signed KEGG-Masked Pathway Context Encoding**: Aggregates member genes into 186 MSigDB KEGG pathways via a learnable signed masked linear projection, preserving opposing up- and down-regulated gene effects.
+- **Pathway-Conditioned Prototype Adaptation (PPA)** & **Sparse Prototype Prior Generation (SPPG)**: Adapts shared morphological base anchors via bounded residuals and predicts an explicit sparse prototype prior with exact zeros via `sparsemax`.
+- **Sparse Relaxed Transport Alignment (SRTA)**: Aligns WSI patches with patient-conditioned anchors through damped proximal dual updates and a calibrated slide-level dustbin, softly reconciling molecular expectation with observed morphology.
+- **Transport-Induced Adaptive Directed Prototype Graph (TIADPG)**: Derives an asymmetric patient-specific prototype graph directly from the transport plan for directed message passing, mass- and flow-aware survival attention, and traceable prototype deletion effects.
+- **Strict Zero-Leakage Evaluation**: Enforces patient-level five-fold cross-validation (`--strict-patient-split`), excludes TCGA normal-tissue samples (codes `10–19`), computes gene standardization and Kaplan–Meier cutoffs strictly on each training fold, and evaluates full slides at test time.
+
+---
+
+## Five-Cohort TCGA Benchmark Summary
+
+Mean ± standard deviation of 5-fold held-out test C-index using frozen `UNI2-h` (1,536-d) patch features:
+
+| Method | Modality | BLCA | BRCA | LUAD | UCEC | GBMLGG | **Overall** |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
+| SNN | T | 0.565 ± 0.035 | 0.609 ± 0.103 | 0.593 ± 0.041 | 0.610 ± 0.085 | 0.856 ± 0.024 | 0.646 |
+| SNNTrans | T | 0.566 ± 0.025 | 0.580 ± 0.039 | 0.577 ± 0.086 | 0.679 ± 0.057 | 0.853 ± 0.020 | 0.651 |
+| CLAM | P | 0.559 ± 0.054 | 0.630 ± 0.064 | <u>0.618 ± 0.023</u> | 0.672 ± 0.077 | 0.840 ± 0.032 | 0.664 |
+| DTFD-MIL | P | 0.567 ± 0.064 | 0.622 ± 0.068 | 0.617 ± 0.024 | 0.677 ± 0.085 | 0.836 ± 0.033 | 0.664 |
+| PTCMIL | P | 0.580 ± 0.074 | 0.610 ± 0.092 | 0.589 ± 0.047 | 0.673 ± 0.082 | 0.824 ± 0.030 | 0.655 |
+| MCAT | P + T | 0.586 ± 0.040 | 0.673 ± 0.072 | 0.586 ± 0.059 | <u>0.710 ± 0.079</u> | 0.869 ± 0.023 | <u>0.685</u> |
+| ProSurv | P + T | 0.577 ± 0.037 | <u>0.709 ± 0.062</u> | 0.597 ± 0.069 | 0.656 ± 0.052 | 0.866 ± 0.040 | 0.681 |
+| CIMA | P + T | <u>0.592 ± 0.053</u> | 0.635 ± 0.079 | 0.602 ± 0.034 | 0.701 ± 0.068 | 0.870 ± 0.027 | 0.680 |
+| MDCS-MoAME | P + T | 0.570 ± 0.051 | 0.636 ± 0.141 | 0.578 ± 0.062 | 0.703 ± 0.041 | **0.874 ± 0.019** | 0.672 |
+| **PSCT-MIL (Ours)** | **P + T** | **0.616 ± 0.068** | **0.715 ± 0.073** | **0.619 ± 0.056** | **0.713 ± 0.083** | <u>0.873 ± 0.021</u> | **0.707** |
+
+---
+
+## Repository Structure
 
 ```text
 PSCT-MIL/
-├── train.py          # data loading, five-fold training, evaluation, KM/AUC analysis
-├── model.py          # PSCT-MIL model and optimization objectives
+├── assets/
+│   └── framework.jpg                 # Architecture overview (Figure 1)
+├── configs/
+│   └── cohorts.json                  # Validated per-cohort CLI hyperparameters
+├── psct_mil/
+│   ├── __init__.py
+│   ├── model.py                      # PSCTMILSurvival, PPA, SPPG, SRTA, TIADPG, multi-loss objective
+│   ├── survival_data.py              # Zero-leakage data loading, TCGA normal guard, C-index
+│   ├── train.py                      # 5-fold CV training, EMA, IPCW td-AUC, KM statistics
+│   ├── run_paper_experiments.py      # Full ablation suite (Tables 3-6, Figs. 2, 3, 6)
+│   └── visualize_psct_transport.py   # Spatial prototype heatmaps & high-assignment patch export
+├── scripts/
+│   ├── run_cohort.py                 # Unified single-cohort launcher (train / ablations)
+│   └── run_all_cohorts.sh            # Sequential 5-cohort benchmark script
+├── tests/
+│   └── test_smoke.py                 # Self-contained synthetic smoke test
 ├── requirements.txt
-├── .gitignore
+├── LICENSE
 └── README.md
 ```
 
-`train.py` is self-contained and does not import code from the original CPDMIL project.
+---
 
 ## Installation
 
-Python 3.9 or newer is recommended. Install a PyTorch build compatible with your CUDA version first, then install the remaining packages:
-
 ```bash
-pip install torch
+conda create -n psct-mil python=3.10 -y
+conda activate psct-mil
 pip install -r requirements.txt
 ```
 
-## Training and testing
+Verify installation with the self-contained synthetic smoke test (runs in ~2 seconds on CPU or GPU):
 
 ```bash
-python train.py \
-  --feat-dir /path/to/pt_features \
-  --csv-dir /path/to/five_fold_splits \
-  --survival-csv /path/to/survival.csv \
-  --gene-expression /path/to/gene_expression.csv \
-  --pathway-map /path/to/pathway_gene_map.csv \
-  --output-dir runs/COHORT
+python tests/test_smoke.py
 ```
 
-The default command trains and tests folds 1--5, selects checkpoints by validation C-index, exports fold-level predictions and metrics to Excel, computes time-dependent AUC, and creates fold-specific Kaplan--Meier plots. Useful options include:
+---
+
+## Data Preparation
+
+Organize preprocessed patch features (extracted from 20× `256×256` WSI patches using frozen `UNI2-h` into `.h5` files with datasets `features` `[N, 1536]` and `coords` `[N, 2]`), patient-level five-fold split CSVs, survival records, transcriptomic matrices, and the binary KEGG pathway–gene matrix (`186 × Q`) as follows:
+
+```text
+data/
+├── TCGA/
+│   └── <COHORT>/uni2_h/<slide_id>.h5
+├── splits/
+│   └── <COHORT>/fold_{1..5}.csv      # columns: train, val, test (patient-disjoint)
+├── clinical/
+│   └── <COHORT>.csv                  # patient survival time (days) & event indicator (0/1)
+└── gene/
+    ├── <COHORT>.csv                  # gene expression matrix (TCGA normal codes 10-19 auto-excluded)
+    └── kegg_pathway_gene_map.csv     # 186 KEGG pathways x gene binary membership matrix
+```
+
+TCGA WSIs, RNA-seq expression profiles, and survival records are publicly available via the [NCI Genomic Data Commons](https://portal.gdc.cancer.gov/). KEGG gene sets are obtained from [MSigDB](https://www.gsea-msigdb.org/gsea/msigdb/).
+
+---
+
+## Training & Evaluation
+
+### Train a single cohort (5-fold zero-leakage CV)
 
 ```bash
-python train.py --help
-python train.py ... --fold-list 1
-python train.py ... --overwrite
-python train.py ... --no-test --no-plot-km
+python scripts/run_cohort.py --cohort BRCA --mode train --data-root data --output-root runs --device-ids 0
 ```
 
-Input paths can alternatively be supplied through `PSCT_FEAT_DIR`, `PSCT_SPLIT_DIR`, `PSCT_SURVIVAL_CSV`, `PSCT_GENE_EXPRESSION`, `PSCT_PATHWAY_MAP`, and `PSCT_OUTPUT_DIR` environment variables.
+Supported `--cohort` values: `BLCA`, `BRCA`, `LUAD`, `UCEC`, `GBMLGG` (hyperparameters automatically loaded from `configs/cohorts.json`).
 
-## Main defaults
+### Run all five TCGA cohorts
 
-- input dimension: 1024
-- hidden dimension: 256
-- pathway hidden dimension: 128
-- prototypes: 16
-- transport iterations: 6
-- transport temperature: 0.15
-- optimizer: AdamW, learning rate `5e-5`, weight decay `1e-4`
-- survival mini-batch size: 8
-- maximum epochs: 50; early-stopping patience: 8
+```bash
+bash scripts/run_all_cohorts.sh data runs 0
+```
 
-All defaults can be overridden from the command line.
+### Run full ablation & sensitivity suite (Tables 3–6, Figs. 2, 3, 6)
 
-## Outputs
+```bash
+python scripts/run_cohort.py --cohort BRCA --mode ablations --data-root data --output-root runs --device-ids 0
+```
 
-The output directory contains fold checkpoints, pathway normalization metadata, `results.json`, `psct_mil_test_results.xlsx`, and KM plots/statistics when testing is enabled.
+### Spatial prototype visualization
 
+```bash
+python psct_mil/visualize_psct_transport.py \
+  --checkpoint runs/GBMLGG/psct_mil_fold_5.pth \
+  --pathway-meta runs/GBMLGG/psct_mil_fold_5_pathway_meta.npz \
+  --feat-dir data/TCGA/GBMLGG/uni2_h \
+  --wsi-dir data/WSI/GBMLGG \
+  --csv-dir data/splits/GBMLGG \
+  --survival-csv data/clinical/GBMLGG.csv \
+  --gene-expression data/gene/GBMLGG.csv \
+  --pathway-map data/gene/kegg_pathway_gene_map.csv \
+  --output-dir runs/GBMLGG/visualizations
+```
+
+---
+
+## Citation
+
+If you find this repository helpful in your research, please cite:
+
+```bibtex
+@article{qiu2026psctmil,
+  title={From Pathways to Phenotypes: Sparse Conditional Transport for Multimodal Cancer Survival Prediction},
+  author={Qiu, Xuemei and Fan, Dawei and Wei, Lifang},
+  year={2026}
+}
+```
+
+## License
+
+This project is released under the [MIT License](LICENSE).
