@@ -1,13 +1,22 @@
-"""End-to-end synthetic smoke test for PSCT-MIL (CPU or GPU, runs in ~2 seconds)."""
+"""End-to-end synthetic smoke & roundtrip test for PSCT-MIL (runs in ~5 seconds on CPU/GPU)."""
+import json
+import subprocess
 import sys
+import tempfile
 from pathlib import Path
+from types import SimpleNamespace
+
+import h5py
 import numpy as np
+import pandas as pd
 import torch
 
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
+sys.path.insert(0, str(ROOT / "psct_mil"))
 
 from psct_mil import PSCTMILSurvival, psct_mil_loss
+import visualize_psct_transport as vis
 
 
 def test_psct_mil_forward_backward_and_intervention():
@@ -29,7 +38,6 @@ def test_psct_mil_forward_backward_and_intervention():
         transport_iters=6,
     )
 
-    # 1. Batched training forward + multi-loss backward
     batch_size, n_patches = 8, 64
     x_b = torch.randn(batch_size, n_patches, input_dim)
     g_b = torch.randn(batch_size, num_genes)
@@ -37,11 +45,10 @@ def test_psct_mil_forward_backward_and_intervention():
     e_b = torch.tensor([1, 0, 1, 1, 0, 1, 0, 1], dtype=torch.float32)
 
     risk_b, aux_b = model.forward_batched(x_b, g_b, return_aux=True)
-    loss, terms = psct_mil_loss(risk_b, t_b, e_b, aux_b)
+    loss, _ = psct_mil_loss(risk_b, t_b, e_b, aux_b)
     assert torch.isfinite(loss), f"Non-finite loss: {loss}"
     loss.backward()
 
-    # 2. Single-slide inference + prototype deletion effects (Eq. 21)
     model.eval()
     with torch.no_grad():
         x_s = torch.randn(120, input_dim)
@@ -58,12 +65,134 @@ def test_psct_mil_forward_backward_and_intervention():
         assert ceff.shape == (16,) and torch.isfinite(ceff).all()
 
     print(
-        f"SMOKE TEST PASSED | loss={float(loss.detach()):.4f} | "
+        f"[1/2] Model smoke PASSED | loss={float(loss.detach()):.4f} | "
         f"active_prior={(prior > 0).sum().item()}/16 | "
         f"active_mass={(mass > 0).sum().item()}/16 | "
         f"max_|delta_r|={float(ceff.abs().max()):.4f}"
     )
 
 
+def test_train_fresh_default_and_visualization_roundtrip():
+    """Verify: (a) train.py trains fresh by default (does not reuse stale checkpoint),
+    (b) visualize_psct_transport loads saved gene_mean/gene_std/pathway_mask/config cleanly,
+    (c) infer_record and compute_pathway_drivers run without error."""
+    rng = np.random.default_rng(7)
+    n_patients, n_genes, n_pathways, feat_dim = 18, 40, 6, 32
+
+    with tempfile.TemporaryDirectory() as td:
+        tmp = Path(td)
+        feat_dir = tmp / "feats"
+        split_dir = tmp / "splits"
+        out_dir = tmp / "out"
+        feat_dir.mkdir()
+        split_dir.mkdir()
+
+        pids = [f"TCGA-01-{i:04d}" for i in range(n_patients)]
+        sids = [f"{pid}-01Z-00-DX1" for pid in pids]
+
+        # Write synthetic HDF5 slide features + coordinates
+        for sid in sids:
+            with h5py.File(feat_dir / f"{sid}.h5", "w") as h5f:
+                h5f.create_dataset("features", data=rng.normal(size=(24, feat_dim)).astype(np.float32))
+                coords = np.stack([np.arange(24) * 256, np.zeros(24, dtype=np.int64)], axis=1)
+                ds = h5f.create_dataset("coords", data=coords)
+                ds.attrs["patch_size"] = 256
+                ds.attrs["level0_width"] = 8192
+                ds.attrs["level0_height"] = 4096
+
+        # Clinical CSV (using standard censorship column)
+        clin = pd.DataFrame({
+            "slide_id": sids,
+            "case_id": pids,
+            "survival_days": np.linspace(120, 1800, n_patients),
+            "censorship": [0 if i % 2 == 0 else 1 for i in range(n_patients)],
+        })
+        clin_csv = tmp / "clinical.csv"
+        clin.to_csv(clin_csv, index=False)
+
+        # Split CSV (patient-disjoint: 10 train, 4 val, 4 test)
+        split_df = pd.DataFrame({
+            "train": pd.Series(sids[:10]),
+            "val": pd.Series(sids[10:14]),
+            "test": pd.Series(sids[14:18]),
+        })
+        split_df.to_csv(split_dir / "fold_1.csv", index=False)
+
+        # Gene expression (genes x samples) + KEGG binary pathway map (pathways x genes)
+        gene_names = [f"GENE_{g:03d}" for g in range(n_genes)]
+        expr = pd.DataFrame(rng.normal(size=(n_genes, n_patients)), index=gene_names, columns=[f"{p}-01A" for p in pids])
+        gene_csv = tmp / "gene.csv"
+        expr.to_csv(gene_csv)
+
+        pw_names = [f"KEGG_PW_{p:02d}" for p in range(n_pathways)]
+        pmask = np.zeros((n_pathways, n_genes), dtype=int)
+        for p_i in range(n_pathways):
+            pmask[p_i, rng.choice(n_genes, size=8, replace=False)] = 1
+        pw_csv = tmp / "kegg_map.csv"
+        pd.DataFrame(pmask, index=pw_names, columns=gene_names).to_csv(pw_csv)
+
+        base_cmd = [
+            sys.executable, "-B", str(ROOT / "psct_mil" / "train.py"),
+            "--feat-dir", str(feat_dir),
+            "--csv-dir", str(split_dir),
+            "--survival-csv", str(clin_csv),
+            "--gene-expression", str(gene_csv),
+            "--pathway-map", str(pw_csv),
+            "--output-dir", str(out_dir),
+            "--fold-list", "1",
+            "--strict-patient-split",
+            "--input-dim", str(feat_dim),
+            "--hidden-dim", "16",
+            "--pathway-hidden-dim", "16",
+            "--adapter-rank", "8",
+            "--batch-size", "6",
+            "--n-event-per-batch", "2",
+            "--max-instances", "16",
+            "--val-fast-instances", "0",
+            "--epochs", "2",
+            "--min-epoch-select", "1",
+            "--no-plot-km",
+        ]
+
+        # Run 1 with K=6
+        r1 = subprocess.run(base_cmd + ["--num-prototypes", "6"], capture_output=True, text=True)
+        assert r1.returncode == 0, f"train.py Run 1 failed:\n{r1.stdout}\n{r1.stderr}"
+        cfg1 = json.loads((out_dir / "psct_mil_fold_1_config.json").read_text(encoding="utf-8"))
+        assert cfg1["num_prototypes"] == 6
+
+        # Run 2 in SAME output-dir with K=8 (must train fresh, NOT reuse K=6 checkpoint!)
+        r2 = subprocess.run(base_cmd + ["--num-prototypes", "8"], capture_output=True, text=True)
+        assert r2.returncode == 0, f"train.py Run 2 (fresh overwrite default) failed:\n{r2.stdout}\n{r2.stderr}"
+        cfg2 = json.loads((out_dir / "psct_mil_fold_1_config.json").read_text(encoding="utf-8"))
+        assert cfg2["num_prototypes"] == 8
+
+        # Visualization checkpoint loading + inference + pathway occlusion roundtrip
+        vargs = SimpleNamespace(
+            fold=1,
+            feat_dir=feat_dir,
+            h5_dir=feat_dir,
+            csv_dir=split_dir,
+            survival_csv=clin_csv,
+            gene_expression=gene_csv,
+            pathway_map=pw_csv,
+            checkpoint_dir=out_dir,
+            patch_size=0,
+        )
+        targs = vis.prepare_train_args(vargs)
+        _, _, test_recs, expr_z, p_mask, p_names, _, _, _ = vis.load_fold_context(vargs, targs)
+        device = torch.device("cpu")
+        model = vis.load_model(vargs, targs, len(p_names), device, pathway_mask=p_mask)
+        assert model.num_prototypes == 8
+        rec = test_recs[0]
+        mol = vis.pathway_for_record(rec, expr_z)
+        case = vis.infer_record(model, rec, mol, vargs, device)
+        assert case["causal_effect"].shape == (8,) and np.isfinite(case["causal_effect"]).all()
+        sens = vis.compute_pathway_drivers(model, case, p_names, vargs, device, pathway_mask=p_mask)
+        assert sens.shape == (n_pathways, 8) and np.isfinite(sens).all()
+
+    print("[2/2] Train fresh-default + Visualization checkpoint roundtrip PASSED!")
+
+
 if __name__ == "__main__":
     test_psct_mil_forward_backward_and_intervention()
+    test_train_fresh_default_and_visualization_roundtrip()

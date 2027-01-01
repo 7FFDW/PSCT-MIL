@@ -93,10 +93,10 @@ data/
 ├── splits/
 │   └── <COHORT>/fold_{1..5}.csv      # columns: train, val, test (patient-disjoint)
 ├── clinical/
-│   └── <COHORT>.csv                  # patient survival time (days) & event indicator (0/1)
+│   └── <COHORT>.csv                  # columns: slide_id, case_id, survival_days, censorship (0=event, 1=censored; or event 0/1)
 └── gene/
-    ├── <COHORT>.csv                  # gene expression matrix (TCGA normal codes 10-19 auto-excluded)
-    └── kegg_pathway_gene_map.csv     # 186 KEGG pathways x gene binary membership matrix
+    ├── <COHORT>.csv                  # genes x samples expression matrix (TCGA normal codes 10-19 auto-excluded)
+    └── kegg_pathway_gene_map.csv     # 186 KEGG pathways x genes binary membership matrix
 ```
 
 TCGA WSIs, RNA-seq expression profiles, and survival records are publicly available via the [NCI Genomic Data Commons](https://portal.gdc.cancer.gov/). KEGG gene sets are obtained from [MSigDB](https://www.gsea-msigdb.org/gsea/msigdb/).
@@ -129,9 +129,11 @@ python scripts/run_cohort.py --cohort BRCA --mode ablations --data-root data --o
 
 ```bash
 python psct_mil/visualize_psct_transport.py \
-  --checkpoint runs/GBMLGG/psct_mil_fold_5.pth \
-  --pathway-meta runs/GBMLGG/psct_mil_fold_5_pathway_meta.npz \
+  --checkpoint-dir runs/GBMLGG \
+  --fold 5 \
+  --split test \
   --feat-dir data/TCGA/GBMLGG/uni2_h \
+  --h5-dir data/TCGA/GBMLGG/uni2_h \
   --wsi-dir data/WSI/GBMLGG \
   --csv-dir data/splits/GBMLGG \
   --survival-csv data/clinical/GBMLGG.csv \

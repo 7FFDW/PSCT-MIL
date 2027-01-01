@@ -291,9 +291,16 @@ def main():
     p.add_argument("--lambda-diversity", type=float, default=0.01)
     p.add_argument("--lambda-dag", type=float, default=1e-3)
     p.add_argument("--lambda-graph-sparse", type=float, default=1e-4)
-    p.add_argument("--overwrite", action="store_true")
+    p.add_argument("--use-dustbin", dest="use_dustbin", action="store_true")
+    p.add_argument("--no-dustbin", dest="use_dustbin", action="store_false")
+    p.add_argument("--resume", action="store_true",
+                   help="Resume from existing paper_experiments_results.json in --output-dir")
+    p.add_argument("--overwrite", action="store_true",
+                   help="Deprecated compatibility flag (fresh execution is now the default unless --resume is set)")
     p.set_defaults(use_dustbin=True, unsigned_pathway_mean=False, missing_pathway="drop")
     args = p.parse_args()
+    if args.overwrite and args.resume:
+        raise ValueError("Cannot specify both --overwrite and --resume")
 
     os.makedirs(args.output_dir, exist_ok=True)
     device = torch.device(f"cuda:{str(args.device_ids).split(',')[0]}" if torch.cuda.is_available() else "cpu")
@@ -331,7 +338,7 @@ def main():
     selected = [k for k, v in catalog.items() if v["section"] in set(args.sections)]
 
     json_path = os.path.join(args.output_dir, "paper_experiments_results.json")
-    results = [] if (args.overwrite or not os.path.isfile(json_path)) else json.loads(Path(json_path).read_text(encoding="utf-8"))
+    results = json.loads(Path(json_path).read_text(encoding="utf-8")) if (args.resume and os.path.isfile(json_path)) else []
     done_keys = {(r["experiment"], int(r["fold"])) for r in results}
 
     for exp_name in selected:

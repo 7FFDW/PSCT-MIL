@@ -88,7 +88,10 @@ def get_args(argv=None):
     p.add_argument("--lambda-diversity", type=float, default=0.01)
     p.add_argument("--lambda-dag", type=float, default=1e-3)
     p.add_argument("--lambda-graph-sparse", type=float, default=1e-4)
-    p.add_argument("--overwrite", action="store_true")
+    p.add_argument("--resume", action="store_true",
+                   help="Reuse existing fold checkpoint in --output-dir instead of training fresh")
+    p.add_argument("--overwrite", action="store_true",
+                   help="Deprecated compatibility flag (fresh training is now the default unless --resume is set)")
     p.add_argument("--test", dest="test", action="store_true")
     p.add_argument("--no-test", dest="test", action="store_false")
     p.add_argument("--plot-km", dest="plot_km", action="store_true",
@@ -108,9 +111,9 @@ def get_args(argv=None):
     p.add_argument("--auc-times", type=float, nargs="*", default=None,
                    help="Optional explicit AUC evaluation times in survival-time units")
     p.set_defaults(test=True, require_pathway=True, plot_km=True, use_dustbin=True)
-    args, unknown = p.parse_known_args(argv)
-    if unknown:
-        print("Ignoring IDE arguments:", unknown)
+    args = p.parse_args(argv)
+    if args.overwrite and args.resume:
+        raise ValueError("Cannot specify both --overwrite and --resume")
     required = [args.feat_dir, args.csv_dir, args.survival_csv, args.gene_expression, args.pathway_map]
     missing = [x for x in required if not os.path.exists(x)]
     if missing:
@@ -224,13 +227,18 @@ def sample_fixed_bag(x, maximum, training):
 
 
 def load_nvme_memmap_cache(nvme_cache_dir):
-    """Load pre-packed fp16 memmap slide features into RAM if available."""
+    """Load pre-packed fp16 memmap slide features (*.bin + *_index.json) into RAM if available."""
     if not nvme_cache_dir:
         return None
-    bin_path = os.path.join(nvme_cache_dir, "brca_uni2_fp16.bin")
-    idx_path = os.path.join(nvme_cache_dir, "brca_uni2_fp16_index.json")
-    if not (os.path.isfile(bin_path) and os.path.isfile(idx_path)):
-        raise FileNotFoundError(f"NVMe cache files not found under {nvme_cache_dir}")
+    idx_candidates = sorted(
+        f for f in os.listdir(nvme_cache_dir) if f.endswith("_index.json")
+    ) if os.path.isdir(nvme_cache_dir) else []
+    if not idx_candidates:
+        raise FileNotFoundError(f"NVMe cache *_index.json not found under {nvme_cache_dir}")
+    idx_path = os.path.join(nvme_cache_dir, idx_candidates[0])
+    bin_path = idx_path[: -len("_index.json")] + ".bin"
+    if not os.path.isfile(bin_path):
+        raise FileNotFoundError(f"NVMe cache binary not found: {bin_path}")
     with open(idx_path, "r", encoding="utf-8") as handle:
         meta = json.load(handle)
     mm = np.memmap(bin_path, dtype=np.float16, mode="r", shape=(meta["total_rows"], meta["dim"]))
@@ -1026,22 +1034,6 @@ def validate_feature_dimensions(records, feat_dir, input_dim):
     print(f"Feature schema verified: {len(checked)} slides, input_dim={input_dim}")
 
 
-def _load_saved_pathway_normalization(meta_path, scores_raw, genes):
-    with np.load(meta_path, allow_pickle=True) as meta:
-        saved_pathways = [str(x) for x in meta["pathways"]]
-        current_pathways = [str(x) for x in scores_raw.columns]
-        if saved_pathways != current_pathways:
-            raise ValueError(f"Saved pathways in {meta_path} differ from current pathway matrix")
-        if [str(x) for x in meta["common_genes"]] != list(genes):
-            raise ValueError(f"Saved common_genes in {meta_path} differ from current expression/pathway files")
-        mean = pd.Series(np.asarray(meta["pathway_mean"], dtype=np.float64), index=current_pathways)
-        std = pd.Series(np.asarray(meta["pathway_std"], dtype=np.float64), index=current_pathways)
-    if not np.isfinite(mean.to_numpy()).all() or not np.isfinite(std.to_numpy()).all() or (std.to_numpy() <= 0).any():
-        raise ValueError(f"Invalid saved pathway normalization in {meta_path}")
-    scores = ((scores_raw - mean) / std).fillna(0.0).astype(np.float32)
-    return scores, mean, std
-
-
 def _load_saved_gene_normalization(meta_path, expr_raw, genes, pathways):
     with np.load(meta_path, allow_pickle=True) as meta:
         saved_pathways = [str(x) for x in meta["pathways"]]
@@ -1106,12 +1098,31 @@ def main():
         checkpoint = os.path.join(args.output_dir, f"psct_mil_fold_{fold}.pth")
         meta_path = os.path.join(args.output_dir, f"psct_mil_fold_{fold}_pathway_meta.npz")
         config_path = os.path.join(args.output_dir, f"psct_mil_fold_{fold}_config.json")
-        reusing_checkpoint = (not args.overwrite) and os.path.exists(checkpoint)
+        reusing_checkpoint = bool(args.resume) and os.path.exists(checkpoint)
 
-        if reusing_checkpoint and os.path.isfile(meta_path):
+        if reusing_checkpoint:
+            if not os.path.isfile(meta_path):
+                raise FileNotFoundError(
+                    f"--resume requested for {checkpoint}, but matching normalization metadata is missing: {meta_path}"
+                )
             expr_z, mean, std = _load_saved_gene_normalization(meta_path, expr_raw, genes, pathways)
             print("Loaded saved training gene normalization:", meta_path)
+            if os.path.isfile(config_path):
+                with open(config_path, "r", encoding="utf-8") as cfg_in:
+                    saved_cfg = json.load(cfg_in)
+                for key in (
+                    "input_dim", "hidden_dim", "pathway_hidden_dim", "num_prototypes",
+                    "adapter_rank", "ppa_scale", "use_dustbin", "dustbin_offset_init",
+                    "transport_temperature", "transport_iters", "marginal_step",
+                    "marginal_relax", "direction_temperature", "direction_init",
+                    "dropout", "gene_dropout", "patch_dropout", "morph_init",
+                    "unsigned_pathway_mean",
+                ):
+                    if key in saved_cfg and hasattr(args, key):
+                        setattr(args, key, saved_cfg[key])
         else:
+            if os.path.exists(checkpoint):
+                os.remove(checkpoint)
             expr_z, mean, std = data.standardize_gene_expression(expr_raw, train_rec)
 
         test_loader = None
@@ -1255,8 +1266,9 @@ def main():
             "n_val_patients": len({r["patient_id"] for r in val_rec}),
             "n_test_patients": len({r["patient_id"] for r in test_rec}),
         }
-        with open(config_path, "w", encoding="utf-8") as cfg_handle:
-            json.dump(fold_config, cfg_handle, indent=2)
+        if not reusing_checkpoint or not os.path.isfile(config_path):
+            with open(config_path, "w", encoding="utf-8") as cfg_handle:
+                json.dump(fold_config, cfg_handle, indent=2)
 
         row = {
             "fold": fold,

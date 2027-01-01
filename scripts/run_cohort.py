@@ -40,6 +40,7 @@ def main():
             "--fold-list", "1", "2", "3", "4", "5",
             "--strict-patient-split",
             "--km-risk-cutoff", "train_median",
+            "--auc-times", "365", "1095", "1825",
             *cfg["cli_args"],
             *extra,
         ]

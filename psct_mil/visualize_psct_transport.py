@@ -58,12 +58,12 @@ DEFAULT_SPLIT_DIR = DEFAULT_METADATA_ROOT / "splits" / "GBMLGG"
 DEFAULT_SURVIVAL_CSV = DEFAULT_METADATA_ROOT / "clinical" / "GBMLGG.csv"
 DEFAULT_GENE_EXPRESSION = DEFAULT_METADATA_ROOT / "gene" / "GBMLGG.csv"
 DEFAULT_PATHWAY_MAP = DEFAULT_METADATA_ROOT / "gene" / "kegg_pathway_gene_map.csv"
-DEFAULT_RUN_DIR = Path(psct_train.HERE) / "runs" / "LUAD_UNIv2_adaptive_direction"
+DEFAULT_RUN_DIR = Path("runs") / "GBMLGG"
 
 
 def get_args(argv=None):
     parser = argparse.ArgumentParser(
-        description="PAMT-style spatial interpretation for trained PSCT-MIL"
+        description="Spatial prototype-transport interpretation for trained PSCT-MIL"
     )
     parser.add_argument("--fold", type=int, default=1)
     parser.add_argument("--device", default="cuda:0")
@@ -82,8 +82,8 @@ def get_args(argv=None):
     parser.add_argument("--heatmap-smooth-factor", type=float, default=0.5,
                         help="Gaussian sigma relative to the projected patch size")
     parser.add_argument(
-        "--heatmap-style", choices=("native", "pamt"), default="native",
-        help="Heatmap reconstruction style; 'pamt' uses normalized Gaussian interpolation",
+        "--heatmap-style", choices=("native", "gaussian"), default="native",
+        help="Heatmap reconstruction style; 'gaussian' uses density-normalized Gaussian interpolation",
     )
     parser.add_argument("--box-scale", type=float, default=1.0,
                         help="Scale of numbered boxes relative to the true patch footprint")
@@ -147,7 +147,7 @@ def get_args(argv=None):
         required.extend([args.feat_dir, args.h5_dir])
     missing = [str(path) for path in required if not path.exists()]
     if missing:
-        message = "Missing required LUAD PSCT inputs:\n" + "\n".join(missing)
+        message = "Missing required PSCT-MIL visualization inputs:\n" + "\n".join(missing)
         if not (args.checkpoint_dir / f"psct_mil_fold_{args.fold}.pth").exists():
             message += (f"\n\nFold {args.fold} has no saved PSCT checkpoint yet. "
                         "Run this script again after training has saved the checkpoint.")
@@ -301,73 +301,81 @@ def prepare_train_args(args):
 def load_fold_context(args, train_args):
     fold_csv = args.csv_dir / f"fold_{args.fold}.csv"
     train_records, val_records, test_records = data.read_survival_splits(str(fold_csv), train_args)
-    scores_raw, genes = data.load_pathway_scores(train_args)
+    expr_raw, pathway_mask, pathways, genes = data.load_gene_expression_and_mask(train_args)
     train_records, val_records, test_records = psct_train.filter_splits_by_pathway(
-        (train_records, val_records, test_records), scores_raw, fold=args.fold,
+        (train_records, val_records, test_records), expr_raw, fold=args.fold,
         missing_pathway=train_args.missing_pathway, require_test=False,
     )
     meta_path = args.checkpoint_dir / f"psct_mil_fold_{args.fold}_pathway_meta.npz"
     if not meta_path.is_file():
-        raise FileNotFoundError(f"Missing training pathway normalization metadata: {meta_path}")
-    # train.py saves pathway names as an object array in this local metadata file.
+        raise FileNotFoundError(f"Missing training normalization metadata: {meta_path}")
     with np.load(meta_path, allow_pickle=True) as meta:
         saved_pathways = [str(x) for x in meta["pathways"]]
-        current_pathways = [str(x) for x in scores_raw.columns]
-        if saved_pathways != current_pathways:
+        if saved_pathways != list(pathways):
             raise ValueError("Current pathway order differs from checkpoint metadata")
-        if [str(x) for x in meta["common_genes"]] != genes:
+        if [str(x) for x in meta["common_genes"]] != list(genes):
             raise ValueError("Current expression/pathway gene order differs from training metadata")
-        mean_values = np.asarray(meta["pathway_mean"]).copy()
-        std_values = np.asarray(meta["pathway_std"]).copy()
-    if (mean_values.shape != (len(current_pathways),) or std_values.shape != mean_values.shape
+        if "gene_mean" not in meta or "gene_std" not in meta:
+            raise KeyError(
+                f"Expected gene_mean/gene_std in {meta_path} (found keys: {list(meta.files)})"
+            )
+        mean_values = np.asarray(meta["gene_mean"], dtype=np.float64).copy()
+        std_values = np.asarray(meta["gene_std"], dtype=np.float64).copy()
+        if "pathway_mask" in meta:
+            pathway_mask = np.asarray(meta["pathway_mask"], dtype=np.float32).copy()
+    if (mean_values.shape != (len(genes),) or std_values.shape != mean_values.shape
             or not np.isfinite(mean_values).all() or not np.isfinite(std_values).all()
             or np.any(std_values <= 0)):
-        raise ValueError(f"Invalid saved pathway normalization in {meta_path}")
-    mean = data.pd.Series(mean_values, index=current_pathways)
-    std = data.pd.Series(std_values, index=current_pathways)
-    scores = ((scores_raw - mean) / std).fillna(0).astype(np.float32)
-    return train_records, val_records, test_records, scores, list(scores.columns), genes, mean, std
+        raise ValueError(f"Invalid saved gene normalization in {meta_path}")
+    mean = data.pd.Series(mean_values, index=genes)
+    std = data.pd.Series(std_values, index=genes)
+    expr_z = ((expr_raw - mean) / std).fillna(0.0).astype(np.float32)
+    return train_records, val_records, test_records, expr_z, pathway_mask, list(pathways), genes, mean, std
 
 
-def load_model(args, train_args, pathway_dim: int, device: torch.device):
+def load_model(args, train_args, pathway_dim: int, device: torch.device, pathway_mask: Optional[np.ndarray] = None):
     checkpoint = args.checkpoint_dir / f"psct_mil_fold_{args.fold}.pth"
     try:
         state = torch.load(checkpoint, map_location=device, weights_only=True)
     except TypeError:
         state = torch.load(checkpoint, map_location=device)
 
-    # Reconstruct the architecture from the trained checkpoint rather than
-    # assuming the current train.py defaults. This keeps visualization valid
-    # for prototype/dimension ablations (for example 8, 16, 24, or 32 anchors).
     required_keys = {
         "base_anchors", "instance_encoder.0.weight",
-        "pathway_encoder.1.weight",
+        "pathway_encoder.2.weight",
     }
     missing_keys = sorted(required_keys.difference(state))
     if missing_keys:
         raise ValueError(
-            f"{checkpoint} is not a compatible PSCT checkpoint; missing keys: "
+            f"{checkpoint} is not a compatible PSCT-MIL checkpoint; missing keys: "
             + ", ".join(missing_keys)
         )
     anchors = state["base_anchors"]
     train_args.num_prototypes = int(anchors.shape[0])
     train_args.hidden_dim = int(anchors.shape[1])
     train_args.input_dim = int(state["instance_encoder.0.weight"].numel())
-    train_args.pathway_hidden_dim = int(state["pathway_encoder.1.weight"].shape[0])
-    if int(state["pathway_encoder.1.weight"].shape[1]) != pathway_dim:
+    train_args.pathway_hidden_dim = int(state["pathway_encoder.2.weight"].shape[0])
+    if int(state["pathway_encoder.2.weight"].shape[1]) != pathway_dim:
         raise ValueError("Checkpoint pathway width differs from the saved pathway metadata")
+    if "ppa_z.weight" in state:
+        train_args.adapter_rank = int(state["ppa_z.weight"].shape[0])
+    if pathway_mask is None and "pathway_mask" in state:
+        pathway_mask = state["pathway_mask"].detach().cpu().numpy().astype(np.float32)
     config_path = args.checkpoint_dir / f"psct_mil_fold_{args.fold}_config.json"
     if config_path.is_file():
         saved_cfg = json.loads(config_path.read_text(encoding="utf-8"))
         for key in (
+            "adapter_rank", "ppa_scale", "use_dustbin", "dustbin_offset_init",
             "transport_temperature", "transport_iters", "marginal_step",
-            "direction_temperature", "direction_init", "dropout",
+            "marginal_relax", "direction_temperature", "direction_init",
+            "dropout", "gene_dropout", "patch_dropout", "morph_init",
+            "unsigned_pathway_mean",
         ):
-            if key in saved_cfg:
+            if key in saved_cfg and hasattr(train_args, key):
                 setattr(train_args, key, saved_cfg[key])
-        print(f"Loaded transport/model hyperparameters from {config_path.name}")
-    model = psct_train.make_model(train_args, pathway_dim, device)
-    model.load_state_dict(state)
+        print(f"Loaded model hyperparameters from {config_path.name}")
+    model = psct_train.make_model(train_args, pathway_dim, device, pathway_mask=pathway_mask)
+    model.load_state_dict(state, strict=True)
     model.eval()
     print(f"Loaded checkpoint: input_dim={train_args.input_dim}, hidden_dim={train_args.hidden_dim}, "
           f"prototypes={train_args.num_prototypes}, pathways={pathway_dim}")
@@ -416,12 +424,12 @@ def infer_record(model, record, pathway, args, device) -> dict:
         raise ValueError(
             f"Feature/coordinate mismatch for {stem}: {len(features)} vs {len(coords)}"
         )
-    expected_dim = int(model.instance_encoder[1].in_features)
+    expected_dim = int(model.input_dim)
     if features.shape[1] != expected_dim:
         raise ValueError(f"Feature width for {stem} is {features.shape[1]}, "
                          f"but the checkpoint expects {expected_dim}")
     x = features.to(device, non_blocking=True)
-    risk, aux = model(x, pathway.to(device), return_aux=True)
+    risk, aux = model(x, pathway.to(device), return_aux=True, compute_intervention=True)
     n = len(features)
     result = {
         "record": record,
@@ -530,7 +538,7 @@ def make_heatmap(case: dict, prototype: int, image: Image.Image,
     footprint_x = max(1.0, float(patch_extent[0] * sx))
     footprint_y = max(1.0, float(patch_extent[1] * sy))
 
-    if style == "pamt":
+    if style == "gaussian":
         # Gaussian-kernel regression converts sampled patch scores into a
         # continuous field while correcting for local sampling density.
         weighted = np.zeros((height, width), dtype=np.float32)
@@ -779,24 +787,33 @@ def stitch_context_patch(case: dict, stitch: Image.Image, index: int,
 
 @torch.inference_mode()
 def compute_pathway_drivers(model, case: dict, pathway_names: Sequence[str],
-                            args, device: torch.device) -> np.ndarray:
+                            args, device: torch.device,
+                            pathway_mask: Optional[np.ndarray] = None) -> np.ndarray:
     features = load_slide_features(case["slide_id"], args).to(device)
-    pathway = torch.as_tensor(case["pathway"], device=device)
-    _, base_aux = model(features, pathway, return_aux=True)
+    molecular = torch.as_tensor(case["pathway"], device=device)
+    _, base_aux = model(features, molecular, return_aux=True, compute_intervention=False)
     base_assignment = base_aux["transport_plan"] * float(len(features))
     sensitivity = torch.zeros(
         len(pathway_names), base_assignment.shape[1], device="cpu"
     )
+    mask_t = None
+    if pathway_mask is not None:
+        mask_t = torch.as_tensor(pathway_mask, device=device) > 0
+    elif hasattr(model, "pathway_mask"):
+        mask_t = model.pathway_mask > 0
     for pathway_index in range(len(pathway_names)):
-        altered = pathway.clone()
-        altered[pathway_index] = 0.0
-        _, altered_aux = model(features, altered, return_aux=True)
+        altered = molecular.clone()
+        if mask_t is not None and altered.numel() == mask_t.shape[1]:
+            altered[mask_t[pathway_index]] = 0.0
+        else:
+            altered[pathway_index] = 0.0
+        _, altered_aux = model(features, altered, return_aux=True, compute_intervention=False)
         altered_assignment = altered_aux["transport_plan"] * float(len(features))
         sensitivity[pathway_index] = (
             altered_assignment - base_assignment
         ).abs().mean(dim=0).detach().cpu()
         del altered_aux, altered_assignment
-    del features, pathway, base_aux, base_assignment
+    del features, molecular, base_aux, base_assignment
     if device.type == "cuda":
         torch.cuda.empty_cache()
     return sensitivity.numpy()
@@ -990,12 +1007,13 @@ def main():
         val_records,
         test_records,
         scores,
+        pathway_mask,
         pathway_names,
         genes,
-        pathway_mean,
-        pathway_std,
+        gene_mean,
+        gene_std,
     ) = load_fold_context(args, train_args)
-    model = load_model(args, train_args, len(pathway_names), device)
+    model = load_model(args, train_args, len(pathway_names), device, pathway_mask=pathway_mask)
 
     split_map = {
         "train": train_records,
@@ -1094,9 +1112,9 @@ def main():
 
             sensitivity = None
             if args.with_pathway_drivers:
-                print("  Computing 186 pathway occlusions...")
+                print(f"  Computing {len(pathway_names)} pathway occlusions...")
                 sensitivity = compute_pathway_drivers(
-                    model, case, pathway_names, args, device
+                    model, case, pathway_names, args, device, pathway_mask=pathway_mask
                 )
 
             top_patch_rows, patch_source, output_files = save_prototype_evidence(

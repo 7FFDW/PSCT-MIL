@@ -256,8 +256,19 @@ def read_survival_splits(path, args, strict_patient_split=False):
                 if not np.isfinite(time_val) or time_val <= 0:
                     counts["invalid_time"] += 1
                     continue
-                censorship = pd.to_numeric(row.get("censorship", np.nan), errors="coerce")
-                if not np.isfinite(censorship) or censorship not in (0.0, 1.0):
+                if "censorship" in row and pd.notna(row.get("censorship", np.nan)):
+                    censorship = pd.to_numeric(row.get("censorship", np.nan), errors="coerce")
+                    if not np.isfinite(censorship) or censorship not in (0.0, 1.0):
+                        counts["invalid_censorship"] += 1
+                        continue
+                    event_val = float(1.0 - censorship)
+                elif "event" in row and pd.notna(row.get("event", np.nan)):
+                    ev = pd.to_numeric(row.get("event", np.nan), errors="coerce")
+                    if not np.isfinite(ev) or ev not in (0.0, 1.0):
+                        counts["invalid_censorship"] += 1
+                        continue
+                    event_val = float(ev)
+                else:
                     counts["invalid_censorship"] += 1
                     continue
 
@@ -272,7 +283,7 @@ def read_survival_splits(path, args, strict_patient_split=False):
                     "slide_id": actual_slide,
                     "patient_id": pid,
                     "time": float(time_val),
-                    "event": float(1.0 - censorship),
+                    "event": event_val,
                 })
         counts["kept"] = len(out)
         return out
